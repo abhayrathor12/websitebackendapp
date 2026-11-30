@@ -1,5 +1,6 @@
 import threading
 
+from django.db import IntegrityError, transaction
 from django.shortcuts import render
 from django.core.mail import send_mail,BadHeaderError
 from rest_framework import viewsets
@@ -516,16 +517,45 @@ class TestRegisterView(APIView):
         return Response({"success": True, "message": "Test registration saved (no payment)"})
 
 
+# Registration form fields copied into the Razorpay order's notes, so the
+# webhook can save the registration even if the browser never calls verify-payment.
+REGISTRATION_NOTE_FIELDS = ("name", "email", "phone", "company_email", "pin_code", "company_name")
+
+
+def first_error_message(errors):
+    """{'email': ['Enter a valid email address.']} -> 'Email: Enter a valid email address.'"""
+    for field, messages in errors.items():
+        text = messages[0] if isinstance(messages, (list, tuple)) and messages else messages
+        return f"{field.replace('_', ' ').capitalize()}: {text}"
+    return "Please check your details and try again."
+
+
 class CreateOrderView(APIView):
 
     def post(self, request):
         amount = 589900  # in paise
 
-        order = client.order.create({
+        order_data = {
             "amount": amount,
             "currency": "INR",
-            "payment_capture": 1
-        })
+            "payment_capture": 1,
+        }
+
+        # Check the form before taking any money, and keep a copy in the order notes
+        registration_data = request.data.get("registration_data")
+        if registration_data is not None:
+            serializer = MasterClassRegistrationSerializer(data=registration_data)
+            if not serializer.is_valid():
+                return Response(
+                    {"success": False, "message": first_error_message(serializer.errors), "errors": serializer.errors},
+                    status=400,
+                )
+            order_data["notes"] = {
+                field: str(serializer.validated_data.get(field) or "")[:250]
+                for field in REGISTRATION_NOTE_FIELDS
+            }
+
+        order = client.order.create(order_data)
 
         return Response({
             "order_id": order["id"],
@@ -564,11 +594,19 @@ class VerifyPaymentView(APIView):
             serializer = MasterClassRegistrationSerializer(data=registration_data)
 
             if serializer.is_valid():
-                registration = serializer.save(
-                    payment_id=payment_id,
-                    order_id=data.get("razorpay_order_id"),
-                    amount=actual_amount_rupees,
-                )
+                try:
+                    with transaction.atomic():
+                        registration = serializer.save(
+                            payment_id=payment_id,
+                            order_id=data.get("razorpay_order_id"),
+                            amount=actual_amount_rupees,
+                        )
+                except IntegrityError:
+                    # The Razorpay webhook saved this payment a moment earlier
+                    return Response({
+                        "success": True,
+                        "message": "Registration already recorded"
+                    })
 
                 # ✅ Send email in background (PythonAnywhere safe)
                 threading.Thread(
@@ -605,6 +643,79 @@ from django.views.decorators.csrf import csrf_exempt
 import json
 
 from .models import MasterClassRegistration
+
+
+def save_registration_from_webhook(payload):
+    """order.paid webhook: save the registration from the order notes, unless
+    verify-payment already did. Returns a short status for the log/response."""
+    payment = (payload.get("payment") or {}).get("entity") or {}
+    order = (payload.get("order") or {}).get("entity") or {}
+    payment_id = payment.get("id")
+    order_id = order.get("id") or payment.get("order_id")
+    if not payment_id:
+        return "no payment id"
+
+    if MasterClassRegistration.objects.filter(payment_id=payment_id).exists():
+        return "already recorded"
+
+    notes = order.get("notes") or {}
+    if not isinstance(notes, dict):  # Razorpay sends [] when an order has no notes
+        notes = {}
+    registration_data = {field: notes.get(field, "") for field in REGISTRATION_NOTE_FIELDS}
+    if not registration_data["name"] or not registration_data["email"]:
+        print(f"⚠️ Razorpay webhook: payment {payment_id} has no registration details in the order notes")
+        return "no registration details"
+
+    serializer = MasterClassRegistrationSerializer(data=registration_data)
+    if not serializer.is_valid():
+        print(f"⚠️ Razorpay webhook: payment {payment_id} has invalid details: {serializer.errors}")
+        return "invalid registration details"
+
+    amount = Decimal(payment.get("amount") or order.get("amount_paid") or 0) / Decimal(100)
+    try:
+        with transaction.atomic():
+            registration = serializer.save(payment_id=payment_id, order_id=order_id, amount=amount)
+    except IntegrityError:
+        return "already recorded"  # verify-payment saved it at the same moment
+
+    print(f"✅ Razorpay webhook saved registration for payment {payment_id}")
+    threading.Thread(target=masterclass_after_payment, args=(registration,), daemon=True).start()
+    return "saved"
+
+
+@csrf_exempt
+@require_POST
+def razorpay_webhook(request):
+    """Razorpay calls this after every paid order (event: order.paid), so the
+    registration is saved even if the person's browser closed before it could
+    call verify-payment. Set up in Razorpay Dashboard -> Webhooks with the same
+    secret as RAZORPAY_WEBHOOK_SECRET."""
+    secret = getattr(settings, "RAZORPAY_WEBHOOK_SECRET", None)
+    if not secret:
+        print("❌ Razorpay webhook: RAZORPAY_WEBHOOK_SECRET is not set")
+        return JsonResponse({"status": "not configured"}, status=503)  # Razorpay retries later
+
+    body = request.body.decode("utf-8")
+    signature = request.headers.get("X-Razorpay-Signature", "")
+    try:
+        client.utility.verify_webhook_signature(body, signature, secret)
+    except razorpay.errors.SignatureVerificationError:
+        return JsonResponse({"status": "invalid signature"}, status=400)
+
+    try:
+        event = json.loads(body)
+    except ValueError:
+        return JsonResponse({"status": "invalid json"}, status=400)
+
+    if event.get("event") != "order.paid":
+        return JsonResponse({"status": "ignored"})
+
+    try:
+        result = save_registration_from_webhook(event.get("payload") or {})
+    except Exception as e:  # never make Razorpay retry forever because of our bug
+        print("❌ Razorpay webhook error:", str(e))
+        return JsonResponse({"status": "error"}, status=500)
+    return JsonResponse({"status": result})
 
 
 @staff_member_required
