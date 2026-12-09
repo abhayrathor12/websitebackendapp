@@ -69,9 +69,9 @@ class MasterClassRegistrationSerializer(serializers.ModelSerializer):
         fields = [
             "id", "name", "email", "phone",
             "company_email", "pin_code", "company_name",  # optional
-            "payment_id", "order_id", "amount", "created_at",
+            "payment_status", "payment_id", "order_id", "amount", "paid_at", "created_at",
         ]
-        read_only_fields = ["id", "payment_id", "order_id", "amount", "created_at"]
+        read_only_fields = ["id", "payment_status", "payment_id", "order_id", "amount", "paid_at", "created_at"]
 
     def validate_pin_code(self, value):
         value = (value or "").strip()

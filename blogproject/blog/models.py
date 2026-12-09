@@ -114,14 +114,26 @@ class MasterClassRegistration(models.Model):
     pin_code = models.CharField(max_length=6, blank=True, default="")
     company_name = models.CharField(max_length=255, blank=True, default="")
 
-    payment_id = models.CharField(max_length=100, unique=True)
-    order_id = models.CharField(max_length=100, blank=True, null=True)
-    amount = models.DecimalField(max_digits=10, decimal_places=2, default=99.00)  # in rupees
+    # Saved as PENDING when "Secure My Seat" is clicked (Razorpay order created),
+    # then updated to PAID with the payment details once the payment is verified.
+    STATUS_PENDING = "pending"
+    STATUS_PAID = "paid"
+    STATUS_CHOICES = [(STATUS_PENDING, "Pending"), (STATUS_PAID, "Paid")]
 
-    created_at = models.DateTimeField(auto_now_add=True)
+    payment_status = models.CharField(max_length=10, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    payment_id = models.CharField(max_length=100, unique=True, null=True, blank=True)  # empty until paid
+    order_id = models.CharField(max_length=100, blank=True, null=True, db_index=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)  # in rupees, set when paid
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    created_at = models.DateTimeField(auto_now_add=True)  # when the form was submitted
 
     class Meta:
         ordering = ["-created_at"]
 
     def __str__(self):
-        return f"{self.name} - {self.email} ({self.payment_id})"
+        return f"{self.name} - {self.email} ({self.payment_id or self.get_payment_status_display()})"
+
+    @property
+    def is_paid(self):
+        return self.payment_status == self.STATUS_PAID

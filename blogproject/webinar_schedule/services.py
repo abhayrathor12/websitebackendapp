@@ -253,7 +253,8 @@ def handle_new_registration(registration):
     Zoho: add them as a participant of the next webinar's meeting (calendar invite).
     Mail 2: meeting link of the next webinar (if one is scheduled).
     Mail 3: portal link."""
-    reg_date = timezone.localtime(registration.created_at, IST).date()
+    # The webinar is chosen from when they paid (the form may have been filled days earlier)
+    reg_date = timezone.localtime(registration.paid_at or registration.created_at, IST).date()
     invite, _ = WebinarInvite.objects.get_or_create(
         registration=registration,
         defaults={"webinar": next_webinar(reg_date)},

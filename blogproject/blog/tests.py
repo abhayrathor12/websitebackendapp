@@ -173,3 +173,105 @@ class CreateOrderAndVerifyTests(TestCase):
         self.assertEqual(res.status_code, 200, res.content)
         self.assertTrue(res.json()["success"])
         self.assertEqual(MasterClassRegistration.objects.count(), 1)
+
+
+# ─── Pending registration on "Secure My Seat", completed when paid ───
+from django.contrib.auth import get_user_model
+
+
+@override_settings(RAZORPAY_WEBHOOK_SECRET=WEBHOOK_SECRET)
+@mock.patch("blog.views.threading.Thread")
+@mock.patch("blog.views.client")
+class PendingRegistrationTests(TestCase):
+    def setUp(self):
+        self.api = APIClient()
+
+    def create_order(self, client, order_id="order_P1", data=None):
+        client.order.create.return_value = {"id": order_id}
+        return self.api.post("/api/create-order/", {"registration_data": data or FORM}, format="json")
+
+    def verify(self, client, order_id="order_P1", payment_id="pay_P1", data=None):
+        client.payment.fetch.return_value = {"amount": 589900}
+        return self.api.post("/api/verify-payment/", {
+            "razorpay_order_id": order_id, "razorpay_payment_id": payment_id, "razorpay_signature": "s",
+            "registration_data": data or FORM,
+        }, format="json")
+
+    def test_secure_click_saves_pending_details(self, client, thread):
+        self.assertEqual(self.create_order(client).status_code, 200)
+        reg = MasterClassRegistration.objects.get()
+        self.assertEqual(reg.payment_status, "pending")
+        self.assertEqual((reg.name, reg.email, reg.company_name, reg.order_id), ("Test User", "test@example.com", "Test Co", "order_P1"))
+        self.assertIsNone(reg.payment_id)
+        self.assertIsNone(reg.paid_at)
+        thread.assert_not_called()  # no emails / portal access before payment
+
+    def test_retry_same_email_reuses_pending_row(self, client, _thread):
+        self.create_order(client, "order_A")
+        self.create_order(client, "order_B", {**FORM, "email": "TEST@example.com", "phone": "9999999999"})
+        reg = MasterClassRegistration.objects.get()
+        self.assertEqual((reg.order_id, reg.phone), ("order_B", "9999999999"))
+
+    def test_different_people_get_own_rows(self, client, _thread):
+        self.create_order(client, "order_A")
+        self.create_order(client, "order_B", {**FORM, "email": "other@example.com"})
+        self.assertEqual(MasterClassRegistration.objects.filter(payment_status="pending").count(), 2)
+
+    def test_paid_row_is_never_reused(self, client, _thread):
+        self.create_order(client, "order_A")
+        self.verify(client, "order_A", "pay_A")
+        self.create_order(client, "order_B")  # same person registers again
+        self.assertEqual(MasterClassRegistration.objects.get(order_id="order_A").payment_status, "paid")
+        self.assertEqual(MasterClassRegistration.objects.get(order_id="order_B").payment_status, "pending")
+
+    def test_verify_completes_pending_row(self, client, thread):
+        self.create_order(client)
+        res = self.verify(client)
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertTrue(res.json()["success"])
+        reg = MasterClassRegistration.objects.get()
+        self.assertEqual((reg.payment_status, reg.payment_id, str(reg.amount)), ("paid", "pay_P1", "5899.00"))
+        self.assertIsNotNone(reg.paid_at)
+        thread.assert_called_once()
+
+    def test_webhook_completes_pending_row(self, client, thread):
+        self.create_order(client)
+        res = RazorpayWebhookTests.send(self, order_paid_event("pay_P1", "order_P1"))
+        self.assertEqual(res.json()["status"], "saved")
+        reg = MasterClassRegistration.objects.get()
+        self.assertEqual((reg.payment_status, reg.payment_id), ("paid", "pay_P1"))
+        thread.assert_called_once()
+
+    def test_verify_then_webhook_completes_once(self, client, thread):
+        self.create_order(client)
+        self.verify(client)
+        res = RazorpayWebhookTests.send(self, order_paid_event("pay_P1", "order_P1"))
+        self.assertEqual(res.json()["status"], "already recorded")
+        self.assertEqual(MasterClassRegistration.objects.count(), 1)
+        self.assertEqual(thread.call_count, 1)
+
+    def test_order_without_pending_row_still_saved(self, client, thread):
+        """An order made by the old page (no pending row): verify saves it from the form, as before."""
+        res = self.verify(client, "order_OLD", "pay_OLD")
+        self.assertEqual(res.status_code, 200, res.content)
+        reg = MasterClassRegistration.objects.get()
+        self.assertEqual((reg.payment_status, reg.order_id, reg.email), ("paid", "order_OLD", "test@example.com"))
+        thread.assert_called_once()
+
+    def test_pending_save_error_does_not_block_payment(self, client, _thread):
+        with mock.patch("blog.views.save_pending_registration", side_effect=Exception("db down")):
+            res = self.create_order(client)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["order_id"], "order_P1")
+
+    def test_list_page_shows_status(self, client, _thread):
+        self.create_order(client, "order_A")
+        self.create_order(client, "order_B", {**FORM, "email": "paid@example.com"})
+        self.verify(client, "order_B", "pay_B")
+        staff = get_user_model().objects.create_user("staff", password="x", is_staff=True)
+        self.client.force_login(staff)
+        html = self.client.get("/api/masterclass-list/", SERVER_NAME="127.0.0.1").content.decode()
+        self.assertIn('data-status="pending"', html)
+        self.assertIn('data-status="paid"', html)
+        self.assertIn("Pending: <strong>1</strong>", html)
+        self.assertIn("Paid: <strong>1</strong>", html)

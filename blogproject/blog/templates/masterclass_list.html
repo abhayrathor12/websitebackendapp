@@ -203,6 +203,32 @@
         color: #047857;
     }
 
+    .badge-pending {
+        display: inline-block;
+        padding: 0.25rem 0.65rem;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        background: #ffedd5;
+        color: #c2410c;
+    }
+
+    .status-filter {
+        padding: 0.6rem 0.9rem;
+        border: 1px solid #e5e7eb;
+        border-radius: 0.5rem;
+        font-size: 0.9rem;
+        background: white;
+        color: #374151;
+        cursor: pointer;
+    }
+
+    .status-filter:focus {
+        outline: none;
+        border-color: #3b82f6;
+        box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
+    }
+
     .payment-id {
         font-family: 'SFMono-Regular', Consolas, monospace;
         font-size: 0.8rem;
@@ -308,10 +334,16 @@
 <div class="masterclass-registrations">
     <div class="page-header">
         <h1>Smart Manufacturing &amp; AI Masterclass 2026 — Registrations</h1>
-        <p>View and manage all paid registrations for the Masterclass</p>
+        <p>Everyone who filled the form. <strong>Paid</strong> = payment completed, <strong>Pending</strong> = filled the form but has not paid yet.</p>
         <div class="stats-row">
             <div class="stat-item">
-                Total Registrations: <strong id="totalCount">{{ registrations|length }}</strong>
+                Total: <strong id="totalCount">{{ registrations|length }}</strong>
+            </div>
+            <div class="stat-item">
+                Paid: <strong>{{ paid_count }}</strong>
+            </div>
+            <div class="stat-item">
+                Pending: <strong>{{ pending_count }}</strong>
             </div>
             <div class="stat-item">
                 Selected: <strong id="selectedCount">0</strong>
@@ -332,6 +364,12 @@
                 onkeyup="filterTable()"
             >
         </div>
+
+        <select id="statusFilter" class="status-filter" onchange="filterTable()" title="Filter by payment status">
+            <option value="">All statuses</option>
+            <option value="paid">Paid only</option>
+            <option value="pending">Pending only</option>
+        </select>
 
         <div class="action-buttons">
             <button class="btn btn-download" onclick="downloadCSV()">
@@ -367,13 +405,14 @@
                     <th>Order ID</th>
                     <th style="text-align: center;">Amount</th>
                     <th style="text-align: center;">Status</th>
-                    <th>Registered On</th>
+                    <th>Form Filled On</th>
+                    <th>Paid On</th>
                     <th style="text-align: center; width: 60px;">Action</th>
                 </tr>
             </thead>
             <tbody id="tableBody">
                 {% for reg in registrations %}
-                <tr data-id="{{ reg.id }}">
+                <tr data-id="{{ reg.id }}" data-status="{{ reg.payment_status }}">
                     <td><input type="checkbox" class="row-checkbox"></td>
                     <td class="row-number"></td>
                     <td><strong>{{ reg.name }}</strong></td>
@@ -382,11 +421,12 @@
                     <td>{{ reg.company_name|default:"—" }}</td>
                     <td>{{ reg.company_email|default:"—" }}</td>
                     <td>{{ reg.pin_code|default:"—" }}</td>
-                    <td><span class="payment-id">{{ reg.payment_id }}</span></td>
+                    <td>{% if reg.payment_id %}<span class="payment-id">{{ reg.payment_id }}</span>{% else %}—{% endif %}</td>
                     <td>{{ reg.order_id|default:"—" }}</td>
-                    <td style="text-align: center;">₹{{ reg.amount|floatformat:"0" }}</td>
-                    <td style="text-align: center;"><span class="badge-paid">Paid</span></td>
+                    <td style="text-align: center;">{% if reg.is_paid %}₹{{ reg.amount|floatformat:"0" }}{% else %}—{% endif %}</td>
+                    <td style="text-align: center;">{% if reg.is_paid %}<span class="badge-paid">Paid</span>{% else %}<span class="badge-pending">Pending</span>{% endif %}</td>
                     <td>{{ reg.created_at|date:"M d, Y H:i" }}</td>
+                    <td>{% if reg.paid_at %}{{ reg.paid_at|date:"M d, Y H:i" }}{% else %}—{% endif %}</td>
                     <td style="text-align: center;">
                         <button class="icon-btn delete-btn" onclick="deleteSingle({{ reg.id }})" title="Delete">
                             <svg viewBox="0 0 20 20" fill="none">
@@ -397,13 +437,13 @@
                 </tr>
                 {% empty %}
                 <tr>
-                    <td colspan="14" class="empty-state">
+                    <td colspan="15" class="empty-state">
                         <svg viewBox="0 0 64 64" fill="none">
                             <path d="M32 8L8 20V36C8 48 32 56 32 56C32 56 56 48 56 36V20L32 8Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                             <path d="M32 32V32.01M32 24V28" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
                         </svg>
                         <div style="font-size: 1.1rem; margin-bottom: 0.5rem;">No registrations yet</div>
-                        <div style="font-size: 0.9rem;">Paid registrations will appear here once participants sign up</div>
+                        <div style="font-size: 0.9rem;">Registrations will appear here once participants fill the form</div>
                     </td>
                 </tr>
                 {% endfor %}
@@ -462,7 +502,11 @@ function changePage(dir) {
 
 function filterTable() {
     const q = document.getElementById('searchInput').value.toLowerCase();
-    filteredRows = allRows.filter(row => row.innerText.toLowerCase().includes(q));
+    const status = document.getElementById('statusFilter').value;
+    filteredRows = allRows.filter(row =>
+        row.innerText.toLowerCase().includes(q) &&
+        (!status || row.dataset.status === status)
+    );
     showPage(1);
 }
 
@@ -512,18 +556,18 @@ function downloadCSV() {
     const rowsToExport = selectedRows.length > 0 ? selectedRows : filteredRows;
     if (!rowsToExport.length) { alert("No data to export"); return; }
 
-    let csv = "Name,Email,Phone,Company Name,Company Email,Pin Code,Payment ID,Order ID,Amount,Registered On\n";
+    let csv = "Name,Email,Phone,Company Name,Company Email,Pin Code,Payment ID,Order ID,Amount,Status,Form Filled On,Paid On\n";
 
     rowsToExport.forEach(row => {
         const cols = row.querySelectorAll("td");
-        if (cols.length < 13) return;
+        if (cols.length < 15) return;
         const text = i => {
             const v = cols[i].innerText.trim();
             return v === "—" ? "" : v.replace(/"/g, '""');
         };
         // Columns: 0 checkbox, 1 no., 2 name, 3 email, 4 phone, 5 company name, 6 company email,
-        // 7 pin code, 8 payment id, 9 order id, 10 amount, 11 status, 12 registered on, 13 action
-        const values = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12].map(text);
+        // 7 pin code, 8 payment id, 9 order id, 10 amount, 11 status, 12 form filled on, 13 paid on, 14 action
+        const values = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13].map(text);
         csv += values.map(v => `"${v}"`).join(",") + "\n";
     });
 

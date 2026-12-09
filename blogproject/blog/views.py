@@ -1,6 +1,7 @@
 import threading
 
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 from django.shortcuts import render
 from django.core.mail import send_mail,BadHeaderError
 from rest_framework import viewsets
@@ -415,7 +416,7 @@ def send_masterclass_emails(registration):
     try:
         first_name = (registration.name or "").strip().split(" ")[0] or "there"
         registered_at = dj_timezone.localtime(
-            registration.created_at, ZoneInfo("Asia/Kolkata")
+            registration.paid_at or registration.created_at, ZoneInfo("Asia/Kolkata")
         ).strftime("%d %b %Y, %I:%M %p (IST)")
         amount = f"{registration.amount:,.2f}"
         details = [
@@ -512,6 +513,8 @@ class TestRegisterView(APIView):
             payment_id=f"TEST-{uuid.uuid4().hex[:12]}",
             order_id="TEST-NO-PAYMENT",
             amount=Decimal("0"),
+            payment_status=MasterClassRegistration.STATUS_PAID,
+            paid_at=timezone.now(),
         )
         threading.Thread(target=masterclass_after_payment, args=(registration,), daemon=True).start()
         return Response({"success": True, "message": "Test registration saved (no payment)"})
@@ -530,6 +533,67 @@ def first_error_message(errors):
     return "Please check your details and try again."
 
 
+def save_pending_registration(validated_data, order_id):
+    """'Secure My Seat' clicked: save the person as PENDING with the new Razorpay order.
+    If the same email already has a pending row (closed the payment window and tried
+    again), that row is updated instead of adding a duplicate."""
+    registration = (
+        MasterClassRegistration.objects
+        .filter(email__iexact=validated_data["email"], payment_status=MasterClassRegistration.STATUS_PENDING)
+        .order_by("-id")
+        .first()
+    )
+    if registration is None:
+        registration = MasterClassRegistration(payment_status=MasterClassRegistration.STATUS_PENDING)
+    for field, value in validated_data.items():
+        setattr(registration, field, value)
+    registration.order_id = order_id
+    registration.save()
+    return registration
+
+
+def mark_registration_paid(order_id, payment_id, amount, fallback_data=None):
+    """Payment done (verify-payment or webhook): move the PENDING row of this order to
+    PAID with the payment details. If there is no pending row (e.g. the order was made
+    before this change), a paid row is created from fallback_data (the form details).
+    Returns (registration or None, status). Emails start only when status == 'saved'."""
+    if MasterClassRegistration.objects.filter(payment_id=payment_id).exists():
+        return None, "already recorded"
+
+    try:
+        with transaction.atomic():
+            registration = None
+            if order_id:
+                registration = (
+                    MasterClassRegistration.objects.select_for_update()
+                    .filter(order_id=order_id)
+                    .order_by("-id")
+                    .first()
+                )
+            if registration is not None and registration.is_paid:
+                return None, "already recorded"  # an order can be paid only once
+
+            if registration is None:
+                data = fallback_data or {}
+                if not data.get("name") or not data.get("email"):
+                    return None, "no registration details"
+                serializer = MasterClassRegistrationSerializer(data=data)
+                if not serializer.is_valid():
+                    return None, serializer.errors
+                registration = MasterClassRegistration(order_id=order_id, **serializer.validated_data)
+
+            registration.payment_id = payment_id
+            registration.amount = amount
+            registration.payment_status = MasterClassRegistration.STATUS_PAID
+            registration.paid_at = timezone.now()
+            registration.save()
+    except IntegrityError:
+        return None, "already recorded"  # the other path (verify/webhook) saved it at the same moment
+
+    threading.Thread(target=masterclass_after_payment, args=(registration,), daemon=True).start()
+    return registration, "saved"
+
+
 class CreateOrderView(APIView):
 
     def post(self, request):
@@ -543,6 +607,7 @@ class CreateOrderView(APIView):
 
         # Check the form before taking any money, and keep a copy in the order notes
         registration_data = request.data.get("registration_data")
+        serializer = None
         if registration_data is not None:
             serializer = MasterClassRegistrationSerializer(data=registration_data)
             if not serializer.is_valid():
@@ -556,6 +621,14 @@ class CreateOrderView(APIView):
             }
 
         order = client.order.create(order_data)
+
+        # Save the details now (PENDING); the payment details are added when it is paid
+        if serializer is not None:
+            try:
+                save_pending_registration(serializer.validated_data, order["id"])
+            except Exception as e:
+                # Never block the payment: verify-payment / webhook can still save it
+                print("❌ Could not save pending masterclass registration:", str(e))
 
         return Response({
             "order_id": order["id"],
@@ -590,39 +663,29 @@ class VerifyPaymentView(APIView):
             payment = client.payment.fetch(payment_id)
             actual_amount_rupees = Decimal(payment["amount"]) / Decimal(100)
 
-            registration_data = data.get("registration_data", {})
-            serializer = MasterClassRegistrationSerializer(data=registration_data)
+            _registration, result = mark_registration_paid(
+                order_id=data.get("razorpay_order_id"),
+                payment_id=payment_id,
+                amount=actual_amount_rupees,
+                fallback_data=data.get("registration_data") or {},
+            )
 
-            if serializer.is_valid():
-                try:
-                    with transaction.atomic():
-                        registration = serializer.save(
-                            payment_id=payment_id,
-                            order_id=data.get("razorpay_order_id"),
-                            amount=actual_amount_rupees,
-                        )
-                except IntegrityError:
-                    # The Razorpay webhook saved this payment a moment earlier
-                    return Response({
-                        "success": True,
-                        "message": "Registration already recorded"
-                    })
-
-                # ✅ Send email in background (PythonAnywhere safe)
-                threading.Thread(
-                    target=masterclass_after_payment,
-                    args=(registration,),
-                    daemon=True
-                ).start()
-
+            if result == "saved":
                 return Response({
                     "success": True,
                     "message": "Payment verified & registration saved"
                 })
+            if result == "already recorded":
+                # The Razorpay webhook saved this payment a moment earlier
+                return Response({
+                    "success": True,
+                    "message": "Registration already recorded"
+                })
 
+            errors = result if isinstance(result, dict) else {"registration_data": [result]}
             return Response({
                 "success": False,
-                "errors": serializer.errors
+                "errors": errors
             }, status=400)
 
         except razorpay.errors.SignatureVerificationError:
@@ -646,8 +709,9 @@ from .models import MasterClassRegistration
 
 
 def save_registration_from_webhook(payload):
-    """order.paid webhook: save the registration from the order notes, unless
-    verify-payment already did. Returns a short status for the log/response."""
+    """order.paid webhook: mark the pending registration of this order as paid
+    (or save it from the order notes), unless verify-payment already did.
+    Returns a short status for the log/response."""
     payment = (payload.get("payment") or {}).get("entity") or {}
     order = (payload.get("order") or {}).get("entity") or {}
     payment_id = payment.get("id")
@@ -655,32 +719,22 @@ def save_registration_from_webhook(payload):
     if not payment_id:
         return "no payment id"
 
-    if MasterClassRegistration.objects.filter(payment_id=payment_id).exists():
-        return "already recorded"
-
     notes = order.get("notes") or {}
     if not isinstance(notes, dict):  # Razorpay sends [] when an order has no notes
         notes = {}
     registration_data = {field: notes.get(field, "") for field in REGISTRATION_NOTE_FIELDS}
-    if not registration_data["name"] or not registration_data["email"]:
-        print(f"⚠️ Razorpay webhook: payment {payment_id} has no registration details in the order notes")
-        return "no registration details"
-
-    serializer = MasterClassRegistrationSerializer(data=registration_data)
-    if not serializer.is_valid():
-        print(f"⚠️ Razorpay webhook: payment {payment_id} has invalid details: {serializer.errors}")
-        return "invalid registration details"
 
     amount = Decimal(payment.get("amount") or order.get("amount_paid") or 0) / Decimal(100)
-    try:
-        with transaction.atomic():
-            registration = serializer.save(payment_id=payment_id, order_id=order_id, amount=amount)
-    except IntegrityError:
-        return "already recorded"  # verify-payment saved it at the same moment
+    _registration, result = mark_registration_paid(order_id, payment_id, amount, registration_data)
 
-    print(f"✅ Razorpay webhook saved registration for payment {payment_id}")
-    threading.Thread(target=masterclass_after_payment, args=(registration,), daemon=True).start()
-    return "saved"
+    if result == "saved":
+        print(f"✅ Razorpay webhook saved registration for payment {payment_id}")
+    elif result == "no registration details":
+        print(f"⚠️ Razorpay webhook: payment {payment_id} has no registration details in the order notes")
+    elif isinstance(result, dict):
+        print(f"⚠️ Razorpay webhook: payment {payment_id} has invalid details: {result}")
+        result = "invalid registration details"
+    return result
 
 
 @csrf_exempt
@@ -720,8 +774,13 @@ def razorpay_webhook(request):
 
 @staff_member_required
 def masterclass_list(request):
-    registrations = MasterClassRegistration.objects.all().order_by("-id")
-    return render(request, "masterclass_list.html", {"registrations": registrations})
+    registrations = list(MasterClassRegistration.objects.all().order_by("-id"))
+    paid_count = sum(1 for reg in registrations if reg.is_paid)
+    return render(request, "masterclass_list.html", {
+        "registrations": registrations,
+        "paid_count": paid_count,
+        "pending_count": len(registrations) - paid_count,
+    })
 
 
 @staff_member_required
