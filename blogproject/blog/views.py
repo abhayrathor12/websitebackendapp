@@ -597,7 +597,7 @@ def mark_registration_paid(order_id, payment_id, amount, fallback_data=None):
 class CreateOrderView(APIView):
 
     def post(self, request):
-        amount = 589900  # in paise
+        amount = 100  # in paise
 
         order_data = {
             "amount": amount,
